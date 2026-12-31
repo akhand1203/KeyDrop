@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, HeadObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { randomUUID } from "crypto";
 import "dotenv/config";
@@ -106,4 +106,48 @@ app.post("/api/files/complete", async (req, res) => {
   ]);
   res.json({ status: "active" });
 });
+
+const accessLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 60 });
+
+async function findSharedSpace(shareKey = "") {
+  const { rows } = await db.query(
+    "select id from share_spaces where key_hash = $1 and revoked_at is null and expires_at > now()",
+    [hash(shareKey.trim().toUpperCase())]
+  );
+  return rows[0]?.id as string | undefined;
+}
+
+app.get("/api/spaces/files", accessLimiter, async (req, res) => {
+  const spaceId = await findSharedSpace(req.get("x-share-key"));
+  if (!spaceId) return void res.status(401).json({ error: "Invalid or expired key" });
+
+  const { rows } = await db.query(
+    "select id, original_name, size_bytes from files where share_space_id = $1 and status = 'active' order by created_at",
+    [spaceId]
+  );
+  res.json(rows);
+});
+
+app.post("/api/files/:id/download-url", accessLimiter, async (req, res) => {
+  const spaceId = await findSharedSpace(req.get("x-share-key"));
+  if (!spaceId) return void res.status(401).json({ error: "Invalid or expired key" });
+
+  const { rows } = await db.query(
+    "select object_key, original_name from files where id = $1 and share_space_id = $2 and status = 'active'",
+    [req.params.id, spaceId]
+  );
+  if (!rows[0]) return void res.status(404).json({ error: "File not found" });
+
+  const url = await getSignedUrl(
+    s3,
+    new GetObjectCommand({
+      Bucket,
+      Key: rows[0].object_key,
+      ResponseContentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(rows[0].original_name)}`,
+    }),
+    { expiresIn: 300 }
+  );
+  res.json({ url });
+});
+
 app.listen(4000, () => console.log("API on http://localhost:4000"));
